@@ -5,7 +5,7 @@ Answer questions about this git change.
 When no question follows this paste, explain this change.
 
 1. Resolve the pinned SHAs.
-   Run `git rev-parse --verify e39067666d818ef0688817b286fc7292be7e0be4` and `git rev-parse --verify 50d7f10ef3982449eb9acaafba7ad14b9780e526` in this repository.
+   Run `git rev-parse --verify e39067666d818ef0688817b286fc7292be7e0be4` and `git rev-parse --verify 92e7b5787374cac88b09c372f93efdef710c54b7` in this repository.
    Done when both objects exist.
 
 2. Choose the relevant review concerns.
@@ -24,15 +24,16 @@ Origin: git@github.com:matemolnar8/coomer.git
 
 base (merge-base)  e39067666d818ef0688817b286fc7292be7e0be4
 
-head               50d7f10ef3982449eb9acaafba7ad14b9780e526
+head               92e7b5787374cac88b09c372f93efdef710c54b7
 
 Named refs at pin: origin/main ... HEAD
 
 Read the diff:
 
-git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 50d7f10ef3982449eb9acaafba7ad14b9780e526
+git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 92e7b5787374cac88b09c372f93efdef710c54b7
 
 Commits:
+- 92e7b57 test(overlay): run without a display or window server
 - 50d7f10 refactor(overlay): let one Overlay own what a session needs
 - 5d1643e fix(render): wash the first frame of the Fade In too
 - a6fafe5 fix(packaging): require macOS 26, which the HUD needs
@@ -74,7 +75,7 @@ Questions:
 
 ### 02 Pick the display under the Pointer (`capture`)
 
-`capture_display` finds the `NSScreen` that holds the Pointer with `NSMouseInRect` and captures that screen's display id. The old code gave AppKit's bottom-up Pointer to a Core Graphics lookup that counts from the top: in the test's layout, a Pointer at (3000, 1200) on the upper right monitor matched the lower one.
+`capture_display` finds the `NSScreen` that holds the Pointer with `NSMouseInRect`, captures that screen's display id and returns its geometry as plain data. The old code gave AppKit's bottom-up Pointer to a Core Graphics lookup that counts from the top: in the test's layout, a Pointer at (3000, 1200) on the upper right monitor matched the lower one.
 
 [groups/capture.md](groups/capture.md)
 
@@ -123,10 +124,10 @@ Depends on:
 
 ### 08 Tests on the real window (`tests`)
 
-Nine tests build the real window, view and HUD without showing them, send events through AppKit's queue and read drawn pixels back. They run on the main thread, so the target has its own `main` instead of the default harness.
+Nine tests build the real window, view and HUD without showing them, send events through AppKit's queue and read drawn pixels back. They need no display or window server, and run on the main thread, so the target has its own `main` instead of the default harness.
 
 Attention (tradeoff):
-`cargo test` now needs a display: `main_screen` panics on a machine without one, so a headless CI job would fail. The tests also need `capture`, `hud`, `overlay` and `session` to be public modules. Decide whether both are fine for this repo, which runs no Rust checks in CI today.
+Animations never advance without a display, so the HUD tests read where each one ends from AppKit's `animator()` instead of waiting for it. They would miss an animation that starts but never finishes on a real display. The tests also need `capture`, `hud`, `overlay` and `session` to be public modules. Decide whether both are fine for this repo.
 
 Depends on:
 - 07 One owner per session (`owner`)

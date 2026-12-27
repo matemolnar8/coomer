@@ -5,12 +5,12 @@ Answer questions about this review concern.
 When no question follows this paste, explain this review concern.
 
 1. Resolve the pinned SHAs.
-   Run `git rev-parse --verify e39067666d818ef0688817b286fc7292be7e0be4` and `git rev-parse --verify 50d7f10ef3982449eb9acaafba7ad14b9780e526` in this repository.
+   Run `git rev-parse --verify e39067666d818ef0688817b286fc7292be7e0be4` and `git rev-parse --verify 92e7b5787374cac88b09c372f93efdef710c54b7` in this repository.
    Done when both objects exist.
 
 2. Load the hunks.
    A hunk ref is a pointer into the live git diff at the pinned SHAs.
-   For each hunk ref, run `git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 50d7f10ef3982449eb9acaafba7ad14b9780e526 -- <path>` and keep the hunk whose header matches the @@ range.
+   For each hunk ref, run `git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 92e7b5787374cac88b09c372f93efdef710c54b7 -- <path>` and keep the hunk whose header matches the @@ range.
    Done when every hunk ref has a matching live hunk.
 
 3. Answer from live git.
@@ -25,13 +25,13 @@ Origin: git@github.com:matemolnar8/coomer.git
 
 base (merge-base)  e39067666d818ef0688817b286fc7292be7e0be4
 
-head               50d7f10ef3982449eb9acaafba7ad14b9780e526
+head               92e7b5787374cac88b09c372f93efdef710c54b7
 
 Named refs at pin: origin/main ... HEAD
 
 Read the diff:
 
-git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 50d7f10ef3982449eb9acaafba7ad14b9780e526
+git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 92e7b5787374cac88b09c372f93efdef710c54b7
 
 Review concern 08 of 08: Tests on the real window (`tests`)
 
@@ -39,10 +39,10 @@ Part: One Overlay
 
 The what:
 
-Nine tests build the real window, view and HUD without showing them, send events through AppKit's queue and read drawn pixels back. They run on the main thread, so the target has its own `main` instead of the default harness.
+Nine tests build the real window, view and HUD without showing them, send events through AppKit's queue and read drawn pixels back. They need no display or window server, and run on the main thread, so the target has its own `main` instead of the default harness.
 
 Attention (tradeoff):
-`cargo test` now needs a display: `main_screen` panics on a machine without one, so a headless CI job would fail. The tests also need `capture`, `hud`, `overlay` and `session` to be public modules. Decide whether both are fine for this repo, which runs no Rust checks in CI today.
+Animations never advance without a display, so the HUD tests read where each one ends from AppKit's `animator()` instead of waiting for it. They would miss an animation that starts but never finishes on a real display. The tests also need `capture`, `hud`, `overlay` and `session` to be public modules. Decide whether both are fine for this repo.
 
 Depends on:
 - 07 One owner per session (`owner`)
