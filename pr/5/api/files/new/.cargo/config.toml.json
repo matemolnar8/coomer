@@ -1,1 +1,1 @@
-{"path":".cargo/config.toml","ref":"92e7b5787374cac88b09c372f93efdef710c54b7","side":"new","content":"[env]\n# The HUD's NSGlassEffectView needs macOS 26. Matches LSMinimumSystemVersion in Info.plist.\nMACOSX_DEPLOYMENT_TARGET = { value = \"26.0\", force = true }\n","language":"plaintext"}
+{"path":".cargo/config.toml","ref":"03563dfee0c8c521e59692febe84f95c1bfb1491","side":"new","content":"[env]\n# The HUD's NSGlassEffectView needs macOS 26. Matches LSMinimumSystemVersion in Info.plist.\nMACOSX_DEPLOYMENT_TARGET = { value = \"26.0\", force = true }\n","language":"plaintext"}

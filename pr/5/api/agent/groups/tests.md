@@ -5,12 +5,12 @@ Answer questions about this review concern.
 When no question follows this paste, explain this review concern.
 
 1. Resolve the pinned SHAs.
-   Run `git rev-parse --verify e39067666d818ef0688817b286fc7292be7e0be4` and `git rev-parse --verify 92e7b5787374cac88b09c372f93efdef710c54b7` in this repository.
+   Run `git rev-parse --verify e39067666d818ef0688817b286fc7292be7e0be4` and `git rev-parse --verify 03563dfee0c8c521e59692febe84f95c1bfb1491` in this repository.
    Done when both objects exist.
 
 2. Load the hunks.
    A hunk ref is a pointer into the live git diff at the pinned SHAs.
-   For each hunk ref, run `git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 92e7b5787374cac88b09c372f93efdef710c54b7 -- <path>` and keep the hunk whose header matches the @@ range.
+   For each hunk ref, run `git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 03563dfee0c8c521e59692febe84f95c1bfb1491 -- <path>` and keep the hunk whose header matches the @@ range.
    Done when every hunk ref has a matching live hunk.
 
 3. Answer from live git.
@@ -25,13 +25,13 @@ Origin: git@github.com:matemolnar8/coomer.git
 
 base (merge-base)  e39067666d818ef0688817b286fc7292be7e0be4
 
-head               92e7b5787374cac88b09c372f93efdef710c54b7
+head               03563dfee0c8c521e59692febe84f95c1bfb1491
 
 Named refs at pin: origin/main ... HEAD
 
 Read the diff:
 
-git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 92e7b5787374cac88b09c372f93efdef710c54b7
+git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 03563dfee0c8c521e59692febe84f95c1bfb1491
 
 Review concern 08 of 08: Tests on the real window (`tests`)
 
@@ -39,7 +39,7 @@ Part: One Overlay
 
 The what:
 
-Nine tests build the real window, view and HUD without showing them, send events through AppKit's queue and read drawn pixels back. They need no display or window server, and run on the main thread, so the target has its own `main` instead of the default harness.
+Nine tests build the real window, view and HUD without showing them, send events through AppKit's queue and read drawn pixels back. They need no display or window server, and a new GitHub Actions job runs the whole suite on every pull request.
 
 Attention (tradeoff):
 Animations never advance without a display, so the HUD tests read where each one ends from AppKit's `animator()` instead of waiting for it. They would miss an animation that starts but never finishes on a real display. The tests also need `capture`, `hud`, `overlay` and `session` to be public modules. Decide whether both are fine for this repo.
@@ -51,3 +51,4 @@ Hunk refs for this concern:
 - tests/overlay.rs
 - Cargo.toml@58+57
 - src/lib.rs
+- .github/workflows/test.yml
