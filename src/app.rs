@@ -23,14 +23,14 @@ pub fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let cap = capture::capture_under_cursor(mtm)?;
     let mouse = objc2_app_kit::NSEvent::mouseLocation();
-    let (window, view) = overlay::spawn_window(mtm, &cap.screen, cap.window_frame)?;
+    let display = capture::capture_display(mtm, mouse)?;
+    let (window, view) = overlay::spawn_window(mtm, &display.screen, display.screen.frame())?;
 
     {
         let wp = window.convertPointFromScreen(mouse);
         let vp = view.convertPoint_fromView(wp, None);
-        overlay::start_session(OverlaySession::new(cap.cg_image, vp));
+        overlay::start_session(OverlaySession::new(display.screenshot, vp));
         overlay::refresh_hud_visibility();
     }
 
