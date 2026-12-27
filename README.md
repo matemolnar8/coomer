@@ -19,6 +19,8 @@ Inspired by [boomer](https://github.com/tsoding/boomer), the Linux zoomer by Tso
 
 ## Build
 
+Needs macOS 26, for the HUD's glass.
+
 ```sh
 cargo build --release
 ```

@@ -1,0 +1,3 @@
+[env]
+# The HUD's NSGlassEffectView needs macOS 26. Matches LSMinimumSystemVersion in Info.plist.
+MACOSX_DEPLOYMENT_TARGET = { value = "26.0", force = true }
