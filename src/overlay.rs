@@ -1,66 +1,59 @@
+//! The Overlay's window and view, and the Overlay Session they show.
+
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
-use objc2::{MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSCursor,
-    NSGraphicsContext, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent,
+    NSGraphicsContext, NSScreenSaverWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes};
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
+use objc2_foundation::{
+    MainThreadMarker, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSTimer,
+};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
 
-use crate::session::{OverlaySession, SessionOutcome};
-use crate::{hud, input, render};
+use crate::capture::CapturedDisplay;
+use crate::hud::{self, Hud};
+use crate::input::{self, EventRoute, OverlayIntent};
+use crate::render;
+use crate::session::{OverlaySession, SessionOutcome, SessionSnapshot};
 
-thread_local! {
-    static SESSION: RefCell<Option<OverlaySession>> = const { RefCell::new(None) };
+/// One Overlay Session and everything that keeps it going. Dropping it stops all of that.
+pub struct Overlay {
+    session: Cell<OverlaySession>,
+    screenshot: CFRetained<CGImage>,
+    pub hud: Hud,
+    pub display_link: Retained<CADisplayLink>,
+    settle_timer: Retained<NSTimer>,
+    event_monitor: Retained<AnyObject>,
 }
 
-pub fn start_session(session: OverlaySession) {
-    SESSION.with(|c| {
-        *c.borrow_mut() = Some(session);
-    });
+impl Overlay {
+    pub fn snapshot(&self) -> SessionSnapshot {
+        self.session.get().snapshot()
+    }
+
+    fn update_session<R>(&self, f: impl FnOnce(&mut OverlaySession) -> R) -> R {
+        let mut session = self.session.get();
+        let result = f(&mut session);
+        self.session.set(session);
+        result
+    }
 }
 
-pub fn clear_session() {
-    SESSION.with(|c| {
-        *c.borrow_mut() = None;
-    });
-}
-
-fn with_session<R>(f: impl FnOnce(&OverlaySession) -> R) -> Option<R> {
-    SESSION.with(|c| c.borrow().as_ref().map(f))
-}
-
-fn with_session_mut<R>(f: impl FnOnce(&mut OverlaySession) -> R) -> Option<R> {
-    SESSION.with(|c| c.borrow_mut().as_mut().map(f))
-}
-
-pub(crate) fn refresh_hud_visibility() {
-    let _ = with_session(|session| {
-        let snapshot = session.hud_snapshot();
-        hud::update_visibility(
-            snapshot.pointer_view,
-            snapshot.flashlight_radius,
-            snapshot.flashlight_progress,
-        );
-    });
-}
-
-fn stop_overlay(mtm: MainThreadMarker, window: &CoomerWindow) {
-    input::remove_overlay_monitor();
-    DISPLAY_LINK.with(|c| {
-        if let Some(display_link) = c.borrow_mut().take() {
-            display_link.invalidate();
-        }
-    });
-    NSCursor::unhide();
-    hud::clear();
-    clear_session();
-    let app = NSApplication::sharedApplication(mtm);
-    window.orderOut(None);
-    app.stop(None);
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        unsafe { NSEvent::removeMonitor(&self.event_monitor) };
+        self.display_link.invalidate();
+        self.settle_timer.invalidate();
+        self.hud.glass.removeFromSuperview();
+    }
 }
 
 define_class!(
@@ -87,7 +80,7 @@ define_class!(
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = ()]
+    #[ivars = RefCell<Option<Rc<Overlay>>>]
     pub struct CoomerView;
 
     impl CoomerView {
@@ -103,39 +96,34 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _rect: NSRect) {
-            SESSION.with(|c| {
-                let b = c.borrow();
-                let Some(session) = b.as_ref() else {
-                    return;
-                };
-                let Some(ns_ctx) = NSGraphicsContext::currentContext() else {
-                    return;
-                };
-                let bounds = self.bounds();
-                let cg_ctx = ns_ctx.CGContext();
-                render::draw_session(&cg_ctx, bounds, &session.render_snapshot());
-            });
+            let Some(overlay) = self.overlay() else {
+                return;
+            };
+            let Some(ns_ctx) = NSGraphicsContext::currentContext() else {
+                return;
+            };
+            let cg_ctx = ns_ctx.CGContext();
+            render::draw_session(
+                &cg_ctx,
+                self.bounds(),
+                &overlay.screenshot,
+                &overlay.snapshot(),
+            );
         }
 
         #[unsafe(method(stepAnimation:))]
         fn step_animation(&self, display_link: &CADisplayLink) {
+            let Some(overlay) = self.overlay() else {
+                return;
+            };
             let frame_timestamp = display_link.targetTimestamp();
-            let fallback_delta_secs = (display_link.targetTimestamp() - display_link.timestamp())
-                .clamp(0.0, 0.25);
-            let animating = with_session_mut(|session| {
-                let animating = session.step_animation(frame_timestamp, fallback_delta_secs);
-                let snapshot = session.hud_snapshot();
-                hud::update_visibility(
-                    snapshot.pointer_view,
-                    snapshot.flashlight_radius,
-                    snapshot.flashlight_progress,
-                );
-                animating
-            })
-            .unwrap_or(false);
+            let fallback_delta_secs = frame_timestamp - display_link.timestamp();
+            let animating = overlay
+                .update_session(|session| session.step_animation(frame_timestamp, fallback_delta_secs));
+            overlay.hud.refresh(self.bounds(), &overlay.snapshot());
             self.setNeedsDisplay(true);
             if !animating {
-                pause_display_link();
+                display_link.setPaused(true);
             }
         }
     }
@@ -143,45 +131,90 @@ define_class!(
     unsafe impl NSObjectProtocol for CoomerView {}
 );
 
-thread_local! {
-    static DISPLAY_LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
+impl CoomerView {
+    /// The Overlay it shows, until the user quits.
+    ///
+    /// Hands out a reference instead of a borrow, because AppKit may call back into the view while
+    /// one of its methods is still running.
+    pub fn overlay(&self) -> Option<Rc<Overlay>> {
+        self.ivars().borrow().clone()
+    }
+
+    /// Applies one event from the local monitor. Returns whether to swallow it.
+    pub fn handle_event(&self, event: &NSEvent) -> bool {
+        match input::route_event(event, self) {
+            EventRoute::Act(intent) => self.apply_intent(intent),
+            EventRoute::Swallow => true,
+            EventRoute::PassThrough => false,
+        }
+    }
+
+    /// Applies `intent` to the Overlay Session. Returns whether to swallow the event behind it.
+    fn apply_intent(&self, intent: OverlayIntent) -> bool {
+        let Some(overlay) = self.overlay() else {
+            return false;
+        };
+        let bounds = self.bounds();
+        let outcome = overlay.update_session(|session| session.handle(intent, bounds));
+        if outcome == SessionOutcome::Quit {
+            self.quit();
+            return true;
+        }
+
+        if outcome == SessionOutcome::Animate {
+            overlay.display_link.setPaused(false);
+        }
+        overlay.hud.refresh(bounds, &overlay.snapshot());
+        self.setNeedsDisplay(true);
+        outcome != SessionOutcome::PassThrough
+    }
+
+    /// Ends the Overlay Session and makes `NSApplication::run` return.
+    fn quit(&self) {
+        self.ivars().take();
+        if let Some(window) = self.window() {
+            window.orderOut(None);
+        }
+        NSApplication::sharedApplication(self.mtm()).stop(None);
+    }
 }
 
-fn pause_display_link() {
-    DISPLAY_LINK.with(|c| {
-        if let Some(display_link) = c.borrow().as_ref() {
-            display_link.setPaused(true);
-        }
-    });
-}
-
-fn ensure_display_link(view: &CoomerView) {
-    DISPLAY_LINK.with(|c| {
-        if let Some(display_link) = c.borrow().as_ref() {
-            display_link.setPaused(false);
-            return;
-        }
-
-        let display_link =
-            unsafe { view.displayLinkWithTarget_selector(view, sel!(stepAnimation:)) };
-        display_link.setPreferredFrameRateRange(CAFrameRateRange::new(60.0, 120.0, 120.0));
-        unsafe {
-            display_link.addToRunLoop_forMode(&NSRunLoop::currentRunLoop(), NSRunLoopCommonModes);
-        }
-        *c.borrow_mut() = Some(display_link);
-    });
-}
-
-pub fn spawn_window(
+/// Makes the Overlay over the captured display, without showing it. `pointer` is in AppKit's
+/// screen coordinates.
+pub fn build(
     mtm: MainThreadMarker,
-    screen: &NSScreen,
-    window_frame: NSRect,
+    display: CapturedDisplay,
+    pointer: NSPoint,
 ) -> Result<(Retained<CoomerWindow>, Retained<CoomerView>), String> {
+    let window = make_window(mtm, display.frame)?;
+    let view = make_view(mtm, &window)?;
+    window.setContentView(Some(&view));
+    window.makeFirstResponder(Some(&view));
+
+    let hud = Hud::mount(mtm, &view, &display);
+    let pointer_view = view.convertPoint_fromView(window.convertPointFromScreen(pointer), None);
+    let session = OverlaySession::new(pointer_view);
+    hud.refresh(view.bounds(), &session.snapshot());
+
+    let event_monitor = add_event_monitor(&view)?;
+    let overlay = Overlay {
+        session: Cell::new(session),
+        screenshot: display.screenshot,
+        hud,
+        display_link: start_display_link(&view),
+        settle_timer: schedule_settle(&view),
+        event_monitor,
+    };
+    view.ivars().replace(Some(Rc::new(overlay)));
+    Ok((window, view))
+}
+
+fn make_window(mtm: MainThreadMarker, frame: NSRect) -> Result<Retained<CoomerWindow>, String> {
     let this = CoomerWindow::alloc(mtm).set_ivars(());
     let window: Option<Retained<CoomerWindow>> = unsafe {
         msg_send![
             super(this),
-            initWithContentRect: window_frame,
+            initWithContentRect: frame,
             styleMask: NSWindowStyleMask::Borderless,
             backing: NSBackingStoreType::Buffered,
             defer: false,
@@ -189,7 +222,7 @@ pub fn spawn_window(
     };
     let window = window.ok_or("initWithContentRect failed for CoomerWindow")?;
 
-    window.setFrame_display(window_frame, false);
+    window.setFrame_display(frame, false);
     window.setLevel(NSScreenSaverWindowLevel);
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -199,70 +232,57 @@ pub fn spawn_window(
     );
     window.setIgnoresMouseEvents(false);
     window.setAcceptsMouseMovedEvents(true);
+    Ok(window)
+}
 
-    let content_size = window_frame.size;
-    let view_frame = NSRect {
-        origin: NSPoint { x: 0.0, y: 0.0 },
-        size: content_size,
-    };
-
-    let v_this = CoomerView::alloc(mtm).set_ivars(());
+fn make_view(mtm: MainThreadMarker, window: &CoomerWindow) -> Result<Retained<CoomerView>, String> {
+    let frame = NSRect::new(NSPoint::ZERO, window.frame().size);
+    let this = CoomerView::alloc(mtm).set_ivars(RefCell::new(None));
     let view: Option<Retained<CoomerView>> =
-        unsafe { msg_send![super(v_this), initWithFrame: view_frame] };
+        unsafe { msg_send![super(this), initWithFrame: frame] };
     let view = view.ok_or("CoomerView init failed")?;
-
     view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    window.setContentView(Some(&view));
-    hud::mount(mtm, &view, screen);
-    window.makeFirstResponder(Some(&view));
-    ensure_display_link(&view);
-    Ok((window, view))
+    Ok(view)
 }
 
-pub fn retained_content_ns_view(view: &Retained<CoomerView>) -> Retained<NSView> {
-    view.clone().into_super()
-}
-
-pub struct OverlayInputSink {
-    mtm: MainThreadMarker,
-    window: Retained<CoomerWindow>,
-    view: Retained<CoomerView>,
-}
-
-impl OverlayInputSink {
-    pub fn new(
-        mtm: MainThreadMarker,
-        window: Retained<CoomerWindow>,
-        view: Retained<CoomerView>,
-    ) -> Self {
-        Self { mtm, window, view }
+fn start_display_link(view: &CoomerView) -> Retained<CADisplayLink> {
+    let display_link = unsafe { view.displayLinkWithTarget_selector(view, sel!(stepAnimation:)) };
+    display_link.setPreferredFrameRateRange(CAFrameRateRange::new(60.0, 120.0, 120.0));
+    unsafe {
+        display_link.addToRunLoop_forMode(&NSRunLoop::currentRunLoop(), NSRunLoopCommonModes);
     }
+    display_link
+}
 
-    fn apply_outcome(&self, outcome: SessionOutcome) -> input::IntentResult {
-        if outcome.quit {
-            stop_overlay(self.mtm, &self.window);
-            return input::IntentResult::StopOverlay;
+fn schedule_settle(view: &Retained<CoomerView>) -> Retained<NSTimer> {
+    let view = view.clone();
+    let settle = block2::RcBlock::new(move |_timer: NonNull<NSTimer>| {
+        if let Some(overlay) = view.overlay() {
+            overlay.hud.settle(view.bounds());
         }
-
-        if outcome.needs_animation {
-            ensure_display_link(&self.view);
-        }
-        if outcome.needs_redraw {
-            refresh_hud_visibility();
-            self.view.setNeedsDisplay(true);
-        }
-
-        outcome.intent_result
+    });
+    unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+            hud::SETTLE_DELAY_SECS,
+            false,
+            &settle,
+        )
     }
 }
 
-impl input::OverlayIntentSink for OverlayInputSink {
-    fn handle(&mut self, intent: input::OverlayIntent) -> input::IntentResult {
-        let bounds = self.view.bounds();
-        with_session_mut(|session| session.handle(intent, bounds))
-            .map(|outcome| self.apply_outcome(outcome))
-            .unwrap_or(input::IntentResult::PassThrough)
-    }
+fn add_event_monitor(view: &Retained<CoomerView>) -> Result<Retained<AnyObject>, String> {
+    let view = view.clone();
+    let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        if view.handle_event(unsafe { event.as_ref() }) {
+            ptr::null_mut()
+        } else {
+            event.as_ptr()
+        }
+    });
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(input::local_monitor_mask(), &handler)
+    };
+    monitor.ok_or_else(|| "AppKit refused the event monitor".into())
 }

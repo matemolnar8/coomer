@@ -15,24 +15,25 @@ When this file speaks:
 
 ## How it works
 
-One launch is one **Overlay Session**. `app::run` terminates the previous session through `~/.coomer/pid` (**Replacement Launch**), checks **Screen Recording Permission**, captures the display under the pointer, and opens a borderless screen-saver-level window on that screen. A local `NSEvent` monitor in `input` maps events to `OverlayIntent`s; `OverlaySession` applies them and returns a `SessionOutcome` (redraw, animate, quit). A `CADisplayLink` drives the Fade In and Flashlight animations. `render` draws a session snapshot with Core Graphics; the HUD is AppKit glass views mounted on top.
+One launch is one **Overlay Session**. `app::run` terminates the previous session through `~/.coomer/pid` (**Replacement Launch**), checks **Screen Recording Permission**, captures the display under the pointer, and opens a borderless screen-saver-level window on that screen. A local `NSEvent` monitor feeds events to `input`, which maps them to `OverlayIntent`s; `OverlaySession` applies them and returns a `SessionOutcome`. A `CADisplayLink` drives the Fade In and Flashlight animations. `render` draws a session snapshot with Core Graphics; the HUD is AppKit glass views mounted on top.
 
 ## Where code lives
 
-- `src/app.rs` - launch flow, pidfile, `NSApplication` setup
+- `src/app.rs` - launch flow; `src/pidfile.rs` - **Replacement Launch**
 - `src/session.rs` - `OverlaySession`: Zoom, Panning, Flashlight, animation state and tuning constants. No AppKit views.
-- `src/overlay.rs` - `CoomerWindow` / `CoomerView`, display link, session ownership on the main thread
-- `src/input.rs` - key codes, event monitor, `OverlayIntent`; `src/render.rs` - Core Graphics drawing
+- `src/overlay.rs` - `CoomerWindow` / `CoomerView`, and the `Overlay` that owns the session, HUD, event monitor and display link
+- `src/input.rs` - key codes, event routing, `OverlayIntent`; `src/render.rs` - Core Graphics drawing
 - `src/hud.rs` - HUD layout, notch offset, hide-when-obstructing, settle animation
 - `src/capture.rs` - **Display Capture**; `src/permissions.rs` - Screen Recording Permission flow
+- `tests/overlay.rs` - drives the real window, view and HUD on the main thread without showing them. Runs without a display or window server; keep it that way
 - `packaging/Info.plist` + `scripts/package-app.sh` - **Dock-less Agent** bundle; `raycast/` - **Raycast Trigger**
 - `.agents/skills/` - `comprehende`, installed from `matemolnar8/comprehende` via the `skills` CLI (`skills-lock.json`), so update it with `npx skills update`, never by hand; and `pages`, a repo-owned skill with its own publish script. `.claude/skills` symlinks here.
 
 ## Footguns
 
 1. **Launching takes over the screen.** The Overlay covers the display at screen-saver level and grabs input. A Replacement Launch also kills whatever session the user has open. Ask before you run the binary or the bundle. If you started one, end it with `q`/`Esc` or by the PID you tracked.
-2. **Every exit path must clean up.** `app::cleanup_pidfile` runs on normal quit and on the permission-denied exit. A new exit path that skips it leaves a stale pidfile behind.
-3. **Main thread only.** AppKit objects need a `MainThreadMarker`. Session state lives in a main-thread `thread_local!` in `overlay.rs`; do not reach for `Mutex`, `static mut`, or threads to share it.
+2. **The lock on `~/.coomer/pid` marks a running session, not the file or its PID.** `app::run` holds it until it returns. Dropping it early lets a Replacement Launch start without ending this session; a leftover file is harmless.
+3. **Main thread only.** AppKit objects need a `MainThreadMarker`. Session state lives in the `Overlay` that `CoomerView` holds, and dropping it is what Quit does; stop anything new you start in its `Drop`. Do not reach for globals, `Mutex`, or threads to share it.
 
 ## Hit every surface
 

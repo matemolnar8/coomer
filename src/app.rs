@@ -1,70 +1,26 @@
-use crate::capture;
-use crate::input;
-use crate::overlay::{self, OverlayInputSink};
-use crate::permissions;
-use crate::session::OverlaySession;
-use objc2_app_kit::NSApplication;
+use crate::{capture, overlay, permissions, pidfile};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent};
 use objc2_foundation::MainThreadMarker;
-use std::path::PathBuf;
-
-fn coomer_data_dir() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").ok_or("HOME not set")?;
-    let dir = PathBuf::from(home).join(".coomer");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
-}
-
-fn replace_running_instance() -> Result<(), String> {
-    let dir = coomer_data_dir()?;
-    let pidfile = dir.join("pid");
-    if pidfile.exists() {
-        let txt = std::fs::read_to_string(&pidfile).unwrap_or_default();
-        if let Ok(pid) = txt.trim().parse::<libc::pid_t>()
-            && pid > 0
-        {
-            let alive = unsafe { ::libc::kill(pid, 0) } == 0;
-            if alive {
-                unsafe {
-                    ::libc::kill(pid, ::libc::SIGTERM);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(120));
-            }
-        }
-        let _ = std::fs::remove_file(&pidfile);
-    }
-    std::fs::write(&pidfile, format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-pub(crate) fn cleanup_pidfile() {
-    if let Ok(dir) = coomer_data_dir() {
-        let _ = std::fs::remove_file(dir.join("pid"));
-    }
-}
+use std::path::Path;
 
 pub fn run() -> Result<(), String> {
-    replace_running_instance()?;
+    let home = std::env::var_os("HOME").ok_or("HOME not set")?;
+    // Held until this Overlay Session ends.
+    let _running = pidfile::replace_running_session(Path::new(&home))
+        .map_err(|e| format!("could not replace the running session: {e}"))?;
 
     let mtm = MainThreadMarker::new().ok_or("coomer must run on the main thread")?;
 
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
-    permissions::ensure_screen_capture_access(mtm, &app);
-
-    let cap = capture::capture_under_cursor(mtm)?;
-    let mouse = objc2_app_kit::NSEvent::mouseLocation();
-    let (window, view) = overlay::spawn_window(mtm, &cap.screen, cap.window_frame)?;
-
-    {
-        let wp = window.convertPointFromScreen(mouse);
-        let vp = view.convertPoint_fromView(wp, None);
-        overlay::start_session(OverlaySession::new(cap.cg_image, vp));
-        overlay::refresh_hud_visibility();
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    if !permissions::ensure_screen_capture_access(mtm, &app) {
+        println!("Screen Recording permission not granted");
+        return Ok(());
     }
 
-    let view_ns = overlay::retained_content_ns_view(&view);
-    let sink = OverlayInputSink::new(mtm, window.clone(), view.clone());
-    let _monitor = input::install_overlay_monitor(mtm, view_ns, sink);
+    let display = capture::capture_display(mtm, NSEvent::mouseLocation())?;
+    // The Pointer may have moved during the capture.
+    let (window, view) = overlay::build(mtm, display, NSEvent::mouseLocation())?;
 
     #[allow(deprecated)]
     {
@@ -75,8 +31,5 @@ pub fn run() -> Result<(), String> {
     view.setNeedsDisplay(true);
 
     app.run();
-
-    overlay::clear_session();
-    cleanup_pidfile();
     Ok(())
 }
