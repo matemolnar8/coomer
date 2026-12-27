@@ -2,12 +2,11 @@ use core_graphics::access::ScreenCaptureAccess;
 use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication};
 use objc2_foundation::{MainThreadMarker, NSString};
 
-use crate::app::cleanup_pidfile;
-
-pub fn ensure_screen_capture_access(mtm: MainThreadMarker, app: &NSApplication) {
+/// Asks for Screen Recording Permission if coomer doesn't have it. Returns whether it does now.
+pub fn ensure_screen_capture_access(mtm: MainThreadMarker, app: &NSApplication) -> bool {
     let access = ScreenCaptureAccess;
     if access.preflight() {
-        return;
+        return true;
     }
 
     #[allow(deprecated)]
@@ -26,12 +25,5 @@ pub fn ensure_screen_capture_access(mtm: MainThreadMarker, app: &NSApplication) 
 
     let _ = alert.runModal();
 
-    if access.request() {
-        return;
-    }
-
-    println!("Screen Recording permission not granted");
-
-    cleanup_pidfile();
-    std::process::exit(0);
+    access.request()
 }

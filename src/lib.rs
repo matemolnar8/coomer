@@ -15,6 +15,8 @@ mod overlay;
 #[cfg(target_os = "macos")]
 mod permissions;
 #[cfg(target_os = "macos")]
+mod pidfile;
+#[cfg(target_os = "macos")]
 mod render;
 #[cfg(target_os = "macos")]
 mod session;

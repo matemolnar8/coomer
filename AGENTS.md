@@ -19,7 +19,7 @@ One launch is one **Overlay Session**. `app::run` terminates the previous sessio
 
 ## Where code lives
 
-- `src/app.rs` - launch flow, pidfile, `NSApplication` setup
+- `src/app.rs` - launch flow; `src/pidfile.rs` - **Replacement Launch**
 - `src/session.rs` - `OverlaySession`: Zoom, Panning, Flashlight, animation state and tuning constants. No AppKit views.
 - `src/overlay.rs` - `CoomerWindow` / `CoomerView`, display link, session ownership on the main thread
 - `src/input.rs` - key codes, event monitor, `OverlayIntent`; `src/render.rs` - Core Graphics drawing
@@ -31,7 +31,7 @@ One launch is one **Overlay Session**. `app::run` terminates the previous sessio
 ## Footguns
 
 1. **Launching takes over the screen.** The Overlay covers the display at screen-saver level and grabs input. A Replacement Launch also kills whatever session the user has open. Ask before you run the binary or the bundle. If you started one, end it with `q`/`Esc` or by the PID you tracked.
-2. **Every exit path must clean up.** `app::cleanup_pidfile` runs on normal quit and on the permission-denied exit. A new exit path that skips it leaves a stale pidfile behind.
+2. **The lock on `~/.coomer/pid` marks a running session, not the file or its PID.** `app::run` holds it until it returns. Dropping it early lets a Replacement Launch start without ending this session; a leftover file is harmless.
 3. **Main thread only.** AppKit objects need a `MainThreadMarker`. Session state lives in a main-thread `thread_local!` in `overlay.rs`; do not reach for `Mutex`, `static mut`, or threads to share it.
 
 ## Hit every surface
