@@ -5,7 +5,7 @@ Answer questions about this git change.
 When no question follows this paste, explain this change.
 
 1. Resolve the pinned SHAs.
-   Run `git rev-parse --verify e39067666d818ef0688817b286fc7292be7e0be4` and `git rev-parse --verify 03563dfee0c8c521e59692febe84f95c1bfb1491` in this repository.
+   Run `git rev-parse --verify e39067666d818ef0688817b286fc7292be7e0be4` and `git rev-parse --verify 6b67a5c94bbca83caefa2123a15dc1d1f6262667` in this repository.
    Done when both objects exist.
 
 2. Choose the relevant review concerns.
@@ -24,15 +24,17 @@ Origin: git@github.com:matemolnar8/coomer.git
 
 base (merge-base)  e39067666d818ef0688817b286fc7292be7e0be4
 
-head               03563dfee0c8c521e59692febe84f95c1bfb1491
+head               6b67a5c94bbca83caefa2123a15dc1d1f6262667
 
 Named refs at pin: origin/main ... HEAD
 
 Read the diff:
 
-git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 03563dfee0c8c521e59692febe84f95c1bfb1491
+git diff --find-renames e39067666d818ef0688817b286fc7292be7e0be4 6b67a5c94bbca83caefa2123a15dc1d1f6262667
 
 Commits:
+- 6b67a5c ci: put the test job back
+- 4f535cb revert: ci: run the tests on every pull request
 - 03563df ci: run the tests on every pull request
 - 92e7b57 test(overlay): run without a display or window server
 - 50d7f10 refactor(overlay): let one Overlay own what a session needs
