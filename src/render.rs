@@ -35,7 +35,7 @@ pub fn draw_session(cg_ctx: &CGContext, view_bounds: NSRect, snapshot: &RenderSn
     CGContext::draw_image(c, scaled, Some(objc_img));
 
     let fade_progress = fade_in_progress.clamp(0.0, 1.0) as CGFloat;
-    if fade_progress > 0.0 {
+    if fade_progress < 1.0 {
         CGContext::set_rgb_fill_color(c, 1.0, 1.0, 1.0, 0.3 * (1.0 - fade_progress));
         CGContext::begin_path(c);
         CGContext::add_rect(c, bounds);
