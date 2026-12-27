@@ -25,7 +25,7 @@ One launch is one **Overlay Session**. `app::run` terminates the previous sessio
 - `src/input.rs` - key codes, event routing, `OverlayIntent`; `src/render.rs` - Core Graphics drawing
 - `src/hud.rs` - HUD layout, notch offset, hide-when-obstructing, settle animation
 - `src/capture.rs` - **Display Capture**; `src/permissions.rs` - Screen Recording Permission flow
-- `tests/overlay.rs` - drives the real window, view and HUD on the main thread without showing them
+- `tests/overlay.rs` - drives the real window, view and HUD on the main thread without showing them. Runs without a display or window server; keep it that way
 - `packaging/Info.plist` + `scripts/package-app.sh` - **Dock-less Agent** bundle; `raycast/` - **Raycast Trigger**
 - `.agents/skills/` - `comprehende`, installed from `matemolnar8/comprehende` via the `skills` CLI (`skills-lock.json`), so update it with `npx skills update`, never by hand; and `pages`, a repo-owned skill with its own publish script. `.claude/skills` symlinks here.
 

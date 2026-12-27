@@ -1,15 +1,16 @@
-//! Drives the real Overlay window, view and HUD through AppKit, without ever showing them.
+//! Drives the real Overlay window, view and HUD through AppKit, without ever showing them. Needs
+//! neither a display nor the window server, so it also runs over SSH and in CI.
 
 use coomer::capture::CapturedDisplay;
-use coomer::hud::{hud_layout, presentation_frame, reduce_motion_enabled};
+use coomer::hud::{SETTLE_DELAY_SECS, hud_layout, presentation_frame};
 use coomer::overlay::{self, CoomerView, CoomerWindow, Overlay};
 use coomer::session::SessionSnapshot;
 use objc2::rc::{Retained, Weak, autoreleasepool};
-use objc2::runtime::NSObject;
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{Bool, Imp, NSObject, Sel};
+use objc2::{ClassType, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventMask, NSGraphicsContext, NSScreen, NSScreenSaverWindowLevel,
-    NSWindowSharingType,
+    NSAnimatablePropertyContainer, NSApplication, NSEvent, NSEventMask, NSGraphicsContext,
+    NSScreenSaverWindowLevel, NSView, NSWindowSharingType, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -18,7 +19,8 @@ use objc2_core_graphics::{
     CGScrollEventUnit,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop,
+    MainThreadMarker, NSDate, NSDefaultRunLoopMode, NSNumber, NSObjectNSKeyValueCoding, NSPoint,
+    NSRect, NSRunLoop, ns_string,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -29,6 +31,12 @@ const KEY_FLASHLIGHT: u16 = 3;
 const KEY_QUIT: u16 = 12;
 const KEY_ZOOM_IN: u16 = 24;
 const KEY_RESET: u16 = 29;
+
+/// The captured display, with a notch.
+const DISPLAY: NSRect = rect(0.0, 0.0, 1440.0, 900.0);
+const TOP_LEFT_AREA: NSRect = rect(0.0, 868.0, 620.0, 32.0);
+const TOP_RIGHT_AREA: NSRect = rect(820.0, 868.0, 620.0, 32.0);
+const NOTCH_OFFSET: f64 = 18.0;
 
 type Rgb = [u8; 3];
 const LEFT: Rgb = [200, 0, 0];
@@ -64,17 +72,16 @@ fn main() {
 }
 
 fn covers_the_screen(mtm: MainThreadMarker) {
-    let screen = main_screen(mtm).frame();
     let session = open(mtm, NSPoint::new(300.0, 200.0));
 
-    assert_eq!(session.window.frame(), screen);
+    assert_eq!(session.window.frame(), DISPLAY);
     assert_eq!(session.window.level(), NSScreenSaverWindowLevel);
     assert_ne!(session.window.sharingType(), NSWindowSharingType::None);
     assert!(session.window.canBecomeKeyWindow());
     assert!(session.window.acceptsMouseMovedEvents());
     assert!(!session.window.ignoresMouseEvents());
     assert!(!session.window.isVisible());
-    assert_eq!(session.view.frame().size, screen.size);
+    assert_eq!(session.view.frame().size, DISPLAY.size);
     assert_eq!(session.snapshot().pointer_view, NSPoint::new(300.0, 200.0));
 }
 
@@ -87,24 +94,24 @@ fn events_drive_the_session(mtm: MainThreadMarker) {
     session.send(&key(KEY_RESET, true));
     assert_eq!(session.snapshot().zoom, 1.0);
 
-    session.send(&mouse(mtm, CGEventType::MouseMoved, at));
+    session.send(&mouse(CGEventType::MouseMoved, at));
     assert_eq!(session.snapshot().pointer_view, at);
-    session.send(&scroll(mtm, at, 5, false));
+    session.send(&scroll(at, 5, false));
     let zoomed = session.snapshot();
     assert!(zoomed.zoom > 1.0);
 
     let drag_to = |x| {
         let to = NSPoint::new(x, 300.0);
-        session.send(&mouse(mtm, CGEventType::LeftMouseDragged, to));
+        session.send(&mouse(CGEventType::LeftMouseDragged, to));
         session.snapshot().image_origin.x
     };
-    session.send(&mouse(mtm, CGEventType::LeftMouseDown, at));
+    session.send(&mouse(CGEventType::LeftMouseDown, at));
     assert_eq!(drag_to(390.0), zoomed.image_origin.x - 10.0);
-    session.send(&mouse(mtm, CGEventType::LeftMouseUp, at));
+    session.send(&mouse(CGEventType::LeftMouseUp, at));
     assert_eq!(drag_to(300.0), zoomed.image_origin.x - 10.0);
 
     session.send(&key(KEY_FLASHLIGHT, true));
-    session.send(&scroll(mtm, at, 2, true));
+    session.send(&scroll(at, 2, true));
     let flashlight = session.snapshot();
     assert_eq!(
         flashlight.flashlight_radius,
@@ -125,9 +132,9 @@ fn keeps_keys_from_appkit(mtm: MainThreadMarker) {
         assert!(session.view.handle_event(&key));
     }
     for pointer in [
-        mouse(mtm, CGEventType::MouseMoved, at),
-        mouse(mtm, CGEventType::LeftMouseDown, at),
-        scroll(mtm, at, 5, false),
+        mouse(CGEventType::MouseMoved, at),
+        mouse(CGEventType::LeftMouseDown, at),
+        scroll(at, 5, false),
     ] {
         assert!(!session.view.handle_event(&pointer));
     }
@@ -154,7 +161,7 @@ fn draws_zoom(mtm: MainThreadMarker) {
     let canvas = Canvas::new(bounds);
     let anchor = NSPoint::new((bounds.width / 4.0).round(), 100.0);
 
-    session.send(&scroll(mtm, anchor, 10, false));
+    session.send(&scroll(anchor, 10, false));
     canvas.draw(&session.view);
 
     // The halves of the Screenshot met in the middle; 1.7x around the anchor moves that seam.
@@ -191,51 +198,44 @@ fn hud_settles_and_hides(mtm: MainThreadMarker) {
     let bounds = session.view.bounds();
     let overlay = session.overlay();
     let hud = &overlay.hud;
-    let home = |settled| hud_layout(bounds, settled, hud.notch_offset);
+    let home = |settled| hud_layout(bounds, settled, NOTCH_OFFSET);
     assert_eq!(hud.glass.frame(), home(false).glass_frame);
 
-    run_for(Duration::from_secs(2));
-    assert_eq!(hud.glass.frame(), home(true).glass_frame);
-    assert_eq!(hud.hint.frame(), home(true).hint_frame);
-    assert!(hud.title.isHidden());
+    run_for(Duration::from_secs_f64(SETTLE_DELAY_SECS + 0.1));
+    assert_eq!(final_frame(&hud.glass), home(true).glass_frame);
+    assert_eq!(final_frame(&hud.hint), home(true).hint_frame);
+    assert_eq!(final_alpha(&hud.title), 0.0);
 
-    let hide_and_show = [
-        (home(true).glass_frame.origin, true, 0.0),
-        (NSPoint::new(100.0, 100.0), false, 1.0),
-    ];
-    for (pointer, hidden, alpha) in hide_and_show {
-        session.send(&mouse(mtm, CGEventType::MouseMoved, pointer));
-        run_for(Duration::from_millis(600));
-        assert_eq!(hud.glass.alphaValue(), alpha);
-        assert_eq!(
-            hud.glass.frame(),
-            presentation_frame(
-                bounds,
-                home(true).glass_frame,
-                hidden,
-                reduce_motion_enabled()
-            )
-        );
+    let settled = home(true).glass_frame;
+    let away = NSPoint::new(100.0, 100.0);
+    for reduce_motion in [false, true] {
+        set_reduce_motion(reduce_motion);
+        for (pointer, hidden, alpha) in [(settled.origin, true, 0.0), (away, false, 1.0)] {
+            session.send(&mouse(CGEventType::MouseMoved, pointer));
+            assert_eq!(final_alpha(&hud.glass), alpha);
+            assert_eq!(
+                final_frame(&hud.glass),
+                presentation_frame(bounds, settled, hidden, reduce_motion)
+            );
+        }
     }
 }
 
 fn hud_makes_way_without_pointer_events(mtm: MainThreadMarker) {
-    let notch_offset = open(mtm, NSPoint::ZERO).overlay().hud.notch_offset;
-    let pill = hud_layout(main_screen(mtm).frame(), false, notch_offset).glass_frame;
+    let pill = hud_layout(DISPLAY, false, NOTCH_OFFSET).glass_frame;
+    let alpha = |session: &Session| final_alpha(&session.overlay().hud.glass);
     let on_pill = NSPoint::new(pill.origin.x + 10.0, pill.origin.y + 10.0);
     let near_pill = NSPoint::new(on_pill.x, pill.origin.y - 100.0);
 
     let session = open(mtm, on_pill);
-    run_for(Duration::from_millis(600));
-    assert_eq!(session.overlay().hud.glass.alphaValue(), 0.0);
+    assert_eq!(alpha(&session), 0.0);
     drop(session);
 
     let session = open(mtm, near_pill);
     session.send(&key(KEY_FLASHLIGHT, true));
-    assert_eq!(session.overlay().hud.glass.alphaValue(), 1.0);
+    assert_eq!(alpha(&session), 1.0);
     finish_animations(mtm, &session.view);
-    run_for(Duration::from_millis(600));
-    assert_eq!(session.overlay().hud.glass.alphaValue(), 0.0);
+    assert_eq!(alpha(&session), 0.0);
 }
 
 fn quit_stops_everything(mtm: MainThreadMarker) {
@@ -291,34 +291,53 @@ impl Drop for Session {
     }
 }
 
-/// Opens the Overlay on the main screen. The Screenshot is `LEFT` on its left half, `RIGHT` on the
-/// other.
+/// Opens the Overlay on `DISPLAY`. The Screenshot is `LEFT` on its left half, `RIGHT` on the other.
 fn open(mtm: MainThreadMarker, pointer: NSPoint) -> Session {
-    let screen = main_screen(mtm);
-    let size = screen.frame().size;
-    let canvas = Canvas::new(size);
+    set_reduce_motion(false);
+    let canvas = Canvas::new(DISPLAY.size);
     canvas.fill(0.0, LEFT);
-    canvas.fill(size.width / 2.0, RIGHT);
+    canvas.fill(DISPLAY.size.width / 2.0, RIGHT);
     let display = CapturedDisplay {
         screenshot: canvas.image(),
-        screen,
+        frame: DISPLAY,
+        top_left_area: TOP_LEFT_AREA,
+        top_right_area: TOP_RIGHT_AREA,
+        // The areas above must be enough to clear the notch.
+        safe_area_top: 0.0,
     };
     let (window, view) = overlay::build(mtm, display, pointer).unwrap();
     Session { window, view }
 }
 
-fn main_screen(mtm: MainThreadMarker) -> Retained<NSScreen> {
-    NSScreen::screens(mtm)
-        .firstObject()
-        .expect("these tests need a display")
+/// Replaces the machine's Reduce Motion setting.
+fn set_reduce_motion(enabled: bool) {
+    type Getter = extern "C-unwind" fn(&NSWorkspace, Sel) -> Bool;
+    extern "C-unwind" fn on(_: &NSWorkspace, _: Sel) -> Bool {
+        Bool::YES
+    }
+    extern "C-unwind" fn off(_: &NSWorkspace, _: Sel) -> Bool {
+        Bool::NO
+    }
+    let getter: Getter = if enabled { on } else { off };
+    let method = NSWorkspace::class()
+        .instance_method(sel!(accessibilityDisplayShouldReduceMotion))
+        .unwrap();
+    unsafe { method.set_implementation(std::mem::transmute::<Getter, Imp>(getter)) };
+}
+
+const fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), CGSize::new(width, height))
 }
 
 fn key(key_code: u16, down: bool) -> Retained<NSEvent> {
     ns_event(CGEvent::new_keyboard_event(None, key_code, down))
 }
 
-fn mouse(mtm: MainThreadMarker, kind: CGEventType, at: NSPoint) -> Retained<NSEvent> {
-    let at = event_location(mtm, at);
+fn mouse(kind: CGEventType, at: NSPoint) -> Retained<NSEvent> {
+    mouse_from_core_graphics(kind, event_location(at))
+}
+
+fn mouse_from_core_graphics(kind: CGEventType, at: CGPoint) -> Retained<NSEvent> {
     ns_event(CGEvent::new_mouse_event(
         None,
         kind,
@@ -327,9 +346,9 @@ fn mouse(mtm: MainThreadMarker, kind: CGEventType, at: NSPoint) -> Retained<NSEv
     ))
 }
 
-fn scroll(mtm: MainThreadMarker, at: NSPoint, lines: i32, command: bool) -> Retained<NSEvent> {
+fn scroll(at: NSPoint, lines: i32, command: bool) -> Retained<NSEvent> {
     let event = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, lines, 0, 0);
-    CGEvent::set_location(event.as_deref(), event_location(mtm, at));
+    CGEvent::set_location(event.as_deref(), event_location(at));
     let flags = if command {
         CGEventFlags::MaskCommand
     } else {
@@ -339,13 +358,27 @@ fn scroll(mtm: MainThreadMarker, at: NSPoint, lines: i32, command: bool) -> Reta
     ns_event(event)
 }
 
-/// Core Graphics counts down from the main screen's top, the Overlay up from its bottom.
-fn event_location(mtm: MainThreadMarker, at: NSPoint) -> CGPoint {
-    CGPoint::new(at.x, main_screen(mtm).frame().size.height - at.y)
+/// Core Graphics counts down from the top of the main display, wherever AppKit has that. Without a
+/// display it is at 0.
+fn event_location(at: NSPoint) -> CGPoint {
+    let top = mouse_from_core_graphics(CGEventType::MouseMoved, CGPoint::ZERO).locationInWindow();
+    CGPoint::new(at.x, top.y - at.y)
 }
 
 fn ns_event(event: Option<CFRetained<CGEvent>>) -> Retained<NSEvent> {
     NSEvent::eventWithCGEvent(&event.unwrap()).unwrap()
+}
+
+/// Where `view` is once its animations end. Without a display they never advance.
+fn final_frame(view: &NSView) -> NSRect {
+    view.animator().frame()
+}
+
+/// How opaque `view` is once its animations end. Asks by name, because the animator forwards this
+/// getter and objc2 only calls methods it can find.
+fn final_alpha(view: &NSView) -> f64 {
+    let alpha = view.animator().valueForKey(ns_string!("alphaValue"));
+    alpha.unwrap().downcast::<NSNumber>().unwrap().as_f64()
 }
 
 fn run_for(duration: Duration) {

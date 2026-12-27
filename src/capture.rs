@@ -1,12 +1,16 @@
-use objc2::rc::Retained;
 use objc2_app_kit::NSScreen;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGDirectDisplayID, CGImage};
 use objc2_foundation::{MainThreadMarker, NSMouseInRect, NSNumber, NSPoint, NSRect, ns_string};
 
+/// A Screenshot and the display it shows. Rectangles are in AppKit's screen coordinates.
 pub struct CapturedDisplay {
     pub screenshot: CFRetained<CGImage>,
-    pub screen: Retained<NSScreen>,
+    pub frame: NSRect,
+    /// The usable areas beside the notch.
+    pub top_left_area: NSRect,
+    pub top_right_area: NSRect,
+    pub safe_area_top: f64,
 }
 
 /// Captures the display under `pointer`, given in AppKit's screen coordinates.
@@ -22,7 +26,13 @@ pub fn capture_display(mtm: MainThreadMarker, pointer: NSPoint) -> Result<Captur
     let screenshot = objc2_core_graphics::CGDisplayCreateImage(display_id).ok_or(
         "CGDisplayCreateImage returned null (grant Screen Recording to coomer in System Settings)",
     )?;
-    Ok(CapturedDisplay { screenshot, screen })
+    Ok(CapturedDisplay {
+        screenshot,
+        frame: screen.frame(),
+        top_left_area: screen.auxiliaryTopLeftArea(),
+        top_right_area: screen.auxiliaryTopRightArea(),
+        safe_area_top: screen.safeAreaInsets().top,
+    })
 }
 
 /// AppKit's pointer sits on the top edge of the pixel it is over, so the top edge of a screen

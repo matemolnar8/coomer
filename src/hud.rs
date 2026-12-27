@@ -2,13 +2,14 @@ use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAutoresizingMaskOptions, NSColor, NSFont,
-    NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageView, NSScreen, NSTextField, NSView,
+    NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageView, NSTextField, NSView,
     NSWorkspace,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use std::cell::Cell;
 use std::ptr::NonNull;
 
+use crate::capture::CapturedDisplay;
 use crate::session::SessionSnapshot;
 
 mod config {
@@ -167,7 +168,7 @@ fn presentation_alpha(hidden: bool) -> f64 {
     if hidden { 0.0 } else { 1.0 }
 }
 
-pub fn reduce_motion_enabled() -> bool {
+fn reduce_motion_enabled() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
@@ -255,7 +256,7 @@ pub struct Hud {
     icon: Option<Retained<NSImageView>>,
     pub title: Retained<NSTextField>,
     pub hint: Retained<NSTextField>,
-    pub notch_offset: f64,
+    notch_offset: f64,
     presentation: Cell<Presentation>,
 }
 
@@ -269,12 +270,12 @@ struct Presentation {
 
 impl Hud {
     /// Adds the HUD to `host_view`. The caller settles it after `SETTLE_DELAY_SECS`.
-    pub fn mount(mtm: MainThreadMarker, host_view: &NSView, screen: &NSScreen) -> Self {
+    pub fn mount(mtm: MainThreadMarker, host_view: &NSView, display: &CapturedDisplay) -> Self {
         let notch_offset = notch_offset(
-            screen.frame(),
-            screen.auxiliaryTopLeftArea(),
-            screen.auxiliaryTopRightArea(),
-            screen.safeAreaInsets().top,
+            display.frame,
+            display.top_left_area,
+            display.top_right_area,
+            display.safe_area_top,
         );
         let layout = hud_layout(host_view.bounds(), false, notch_offset);
 

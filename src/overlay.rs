@@ -186,12 +186,12 @@ pub fn build(
     display: CapturedDisplay,
     pointer: NSPoint,
 ) -> Result<(Retained<CoomerWindow>, Retained<CoomerView>), String> {
-    let window = make_window(mtm, display.screen.frame())?;
+    let window = make_window(mtm, display.frame)?;
     let view = make_view(mtm, &window)?;
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
 
-    let hud = Hud::mount(mtm, &view, &display.screen);
+    let hud = Hud::mount(mtm, &view, &display);
     let pointer_view = view.convertPoint_fromView(window.convertPointFromScreen(pointer), None);
     let session = OverlaySession::new(pointer_view);
     hud.refresh(view.bounds(), &session.snapshot());
