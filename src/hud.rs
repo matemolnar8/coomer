@@ -5,79 +5,85 @@ use objc2_app_kit::{
     NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageView, NSScreen, NSTextField, NSView,
     NSWorkspace,
 };
-use objc2_foundation::{
-    MainThreadMarker, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString, NSTimer,
-};
-use std::cell::RefCell;
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use std::cell::Cell;
+use std::ptr::NonNull;
+
+use crate::session::SessionSnapshot;
 
 mod config {
-    pub(super) const ANIMATION_DELAY_SECS: f64 = 1.0;
-    pub(super) const ANIMATION_DURATION_SECS: f64 = 0.6;
-    pub(super) const VISIBILITY_SLIDE_SECS: f64 = 0.3;
-    pub(super) const VISIBILITY_FADE_SECS: f64 = 0.3;
+    use super::Metrics;
+
+    pub(super) const SETTLE_DURATION_SECS: f64 = 0.6;
+    pub(super) const VISIBILITY_DURATION_SECS: f64 = 0.3;
     pub(super) const FLASHLIGHT_OVERLAP_PADDING: f64 = 6.0;
     pub(super) const TOP_CORRIDOR_PADDING_X: f64 = 18.0;
     pub(super) const OFFSCREEN_GAP: f64 = 2.0;
-    pub(super) const LAUNCH_WIDTH: f64 = 288.0;
-    pub(super) const SETTLED_WIDTH: f64 = 144.0;
-    pub(super) const LAUNCH_HEIGHT: f64 = 58.0;
-    pub(super) const SETTLED_HEIGHT: f64 = 46.0;
-    pub(super) const CORNER_RADIUS: f64 = SETTLED_HEIGHT / 2.0;
-    pub(super) const TOP_MARGIN_LAUNCH: f64 = 20.0;
-    pub(super) const TOP_MARGIN_SETTLED: f64 = 14.0;
-    pub(super) const LAUNCH_PADDING_X: f64 = 20.0;
-    pub(super) const SETTLED_PADDING_X: f64 = 12.0;
-    pub(super) const LAUNCH_GAP: f64 = 10.0;
-    pub(super) const SETTLED_GAP: f64 = 8.0;
-    pub(super) const LAUNCH_HINT_WIDTH: f64 = 86.0;
-    pub(super) const SETTLED_HINT_WIDTH: f64 = 80.0;
     pub(super) const NOTCH_CLEARANCE: f64 = 6.0;
+    /// A narrower gap between the areas beside the notch means there is no notch.
+    pub(super) const MIN_NOTCH_WIDTH: f64 = 1.0;
+    pub(super) const TEXT_HEIGHT: f64 = 18.0;
+    pub(super) const TITLE_HINT_GAP: f64 = 8.0;
+    pub(super) const MIN_TITLE_WIDTH: f64 = 96.0;
+
+    pub(super) const LAUNCH: Metrics = Metrics {
+        width: 288.0,
+        height: 58.0,
+        top_margin: 20.0,
+        padding_x: 20.0,
+        icon_size: 22.0,
+        gap: 10.0,
+        hint_width: 86.0,
+    };
+    pub(super) const SETTLED: Metrics = Metrics {
+        width: 144.0,
+        height: 46.0,
+        top_margin: 14.0,
+        padding_x: 12.0,
+        icon_size: 18.0,
+        gap: 8.0,
+        hint_width: 80.0,
+    };
 }
 
-struct OverlayHud {
-    glass: Retained<NSGlassEffectView>,
-    content: Retained<NSView>,
-    icon: Option<Retained<NSImageView>>,
-    title: Retained<NSTextField>,
-    hint: Retained<NSTextField>,
-    settled: bool,
-    hidden: bool,
-    reduce_motion: bool,
-    notch_top_offset: f64,
+/// How long after launch the HUD settles.
+pub const SETTLE_DELAY_SECS: f64 = 1.0;
+
+/// The measurements that change when the HUD settles.
+struct Metrics {
+    width: f64,
+    height: f64,
+    top_margin: f64,
+    padding_x: f64,
+    icon_size: f64,
+    gap: f64,
+    hint_width: f64,
 }
 
-struct HudLayout {
-    glass_frame: NSRect,
-    icon_frame: Option<NSRect>,
-    title_frame: NSRect,
-    hint_frame: NSRect,
-    title_alpha: f64,
+/// Frames of the pill in the Overlay, and of its contents in the pill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudLayout {
+    pub glass_frame: NSRect,
+    pub icon_frame: NSRect,
+    pub title_frame: NSRect,
+    pub hint_frame: NSRect,
 }
 
-thread_local! {
-    static HUD: RefCell<Option<OverlayHud>> = const { RefCell::new(None) };
-    static HUD_ANIMATION_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
-}
+/// How far to push the HUD down so it clears the notch. `left` and `right` are the usable areas
+/// beside it, and `safe_area_top` is the fallback for a screen that reports no gap between them.
+fn notch_offset(frame: NSRect, left: NSRect, right: NSRect, safe_area_top: f64) -> f64 {
+    let offset_below =
+        |depth: f64| (depth + config::NOTCH_CLEARANCE - config::LAUNCH.top_margin).max(0.0);
 
-fn notch_top_offset(screen: &NSScreen, launch_top_margin: f64) -> f64 {
-    let left = screen.auxiliaryTopLeftArea();
-    let right = screen.auxiliaryTopRightArea();
     let notch_width = right.origin.x - (left.origin.x + left.size.width);
-    if notch_width <= 1.0 {
-        return 0.0;
+    if notch_width > config::MIN_NOTCH_WIDTH {
+        let screen_top = frame.origin.y + frame.size.height;
+        let offset = offset_below(screen_top - left.origin.y.min(right.origin.y));
+        if offset > 0.0 {
+            return offset;
+        }
     }
-
-    let frame = screen.frame();
-    let screen_top = frame.origin.y + frame.size.height;
-    let notch_bottom = left.origin.y.min(right.origin.y);
-    let notch_depth = (screen_top - notch_bottom).max(0.0);
-
-    (notch_depth + config::NOTCH_CLEARANCE - launch_top_margin).max(0.0)
-}
-
-fn fallback_notch_offset(screen: &NSScreen, launch_top_margin: f64) -> f64 {
-    let NSEdgeInsets { top, .. } = screen.safeAreaInsets();
-    (top + config::NOTCH_CLEARANCE - launch_top_margin).max(0.0)
+    offset_below(safe_area_top)
 }
 
 fn point_in_rect(point: NSPoint, rect: NSRect) -> bool {
@@ -87,15 +93,15 @@ fn point_in_rect(point: NSPoint, rect: NSRect) -> bool {
         && point.y <= rect.origin.y + rect.size.height
 }
 
-fn expand_rect(rect: NSRect, dx: f64, dy: f64) -> NSRect {
+fn expand_rect(rect: NSRect, by: f64) -> NSRect {
     NSRect {
         origin: NSPoint {
-            x: rect.origin.x - dx,
-            y: rect.origin.y - dy,
+            x: rect.origin.x - by,
+            y: rect.origin.y - by,
         },
         size: NSSize {
-            width: rect.size.width + dx * 2.0,
-            height: rect.size.height + dy * 2.0,
+            width: rect.size.width + by * 2.0,
+            height: rect.size.height + by * 2.0,
         },
     }
 }
@@ -112,27 +118,42 @@ fn circle_intersects_rect(center: NSPoint, radius: f64, rect: NSRect) -> bool {
     dx * dx + dy * dy <= radius * radius
 }
 
-fn top_corridor_rect(bounds: NSRect, home_frame: NSRect) -> Option<NSRect> {
-    let top = bounds.origin.y + bounds.size.height;
-    let bottom = home_frame.origin.y + home_frame.size.height;
-    let height = top - bottom;
-    if height <= 0.0 {
-        return None;
-    }
-
-    Some(NSRect {
+/// Whether the HUD would be in the way: under the Pointer, between it and the top edge, or
+/// touching the Flashlight.
+fn is_obstructing(bounds: NSRect, home_frame: NSRect, session: &SessionSnapshot) -> bool {
+    let home_top = home_frame.origin.y + home_frame.size.height;
+    let corridor_height = bounds.origin.y + bounds.size.height - home_top;
+    let corridor = NSRect {
         origin: NSPoint {
             x: home_frame.origin.x - config::TOP_CORRIDOR_PADDING_X,
-            y: bottom,
+            y: home_top,
         },
         size: NSSize {
             width: home_frame.size.width + config::TOP_CORRIDOR_PADDING_X * 2.0,
-            height,
+            height: corridor_height,
         },
-    })
+    };
+
+    point_in_rect(session.pointer_view, home_frame)
+        || (corridor_height > 0.0 && point_in_rect(session.pointer_view, corridor))
+        || (session.flashlight_progress > 0.0
+            && circle_intersects_rect(
+                session.pointer_view,
+                session.drawn_flashlight_radius(),
+                expand_rect(home_frame, config::FLASHLIGHT_OVERLAP_PADDING),
+            ))
 }
 
-fn hidden_frame(bounds: NSRect, home_frame: NSRect) -> NSRect {
+/// Where the pill goes. With Reduce Motion it stays put and only fades.
+pub fn presentation_frame(
+    bounds: NSRect,
+    home_frame: NSRect,
+    hidden: bool,
+    reduce_motion: bool,
+) -> NSRect {
+    if !hidden || reduce_motion {
+        return home_frame;
+    }
     NSRect {
         origin: NSPoint {
             x: home_frame.origin.x,
@@ -142,119 +163,52 @@ fn hidden_frame(bounds: NSRect, home_frame: NSRect) -> NSRect {
     }
 }
 
-fn target_frame(bounds: NSRect, home_frame: NSRect, hidden: bool) -> NSRect {
-    if hidden {
-        hidden_frame(bounds, home_frame)
-    } else {
-        home_frame
-    }
-}
-
-fn presentation_frame(
-    bounds: NSRect,
-    home_frame: NSRect,
-    hidden: bool,
-    reduce_motion: bool,
-) -> NSRect {
-    if reduce_motion {
-        home_frame
-    } else {
-        target_frame(bounds, home_frame, hidden)
-    }
-}
-
 fn presentation_alpha(hidden: bool) -> f64 {
     if hidden { 0.0 } else { 1.0 }
 }
 
-fn reduce_motion_enabled() -> bool {
+pub fn reduce_motion_enabled() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
-fn hud_layout(bounds: NSRect, settled: bool, notch_top_offset: f64) -> HudLayout {
-    let width = if settled {
-        config::SETTLED_WIDTH
+pub fn hud_layout(bounds: NSRect, settled: bool, notch_offset: f64) -> HudLayout {
+    let m = if settled {
+        config::SETTLED
     } else {
-        config::LAUNCH_WIDTH
+        config::LAUNCH
     };
-    let height = if settled {
-        config::SETTLED_HEIGHT
-    } else {
-        config::LAUNCH_HEIGHT
-    };
-    let top_margin = if settled {
-        config::TOP_MARGIN_SETTLED
-    } else {
-        config::TOP_MARGIN_LAUNCH
-    } + notch_top_offset;
-    let glass_frame = NSRect {
+    let rect = |x: f64, y: f64, width: f64, height: f64| NSRect {
         origin: NSPoint {
-            x: ((bounds.size.width - width) * 0.5).round(),
-            y: (bounds.size.height - top_margin - height).round(),
+            x: x.round(),
+            y: y.round(),
         },
         size: NSSize { width, height },
     };
-    let content_bounds = NSRect {
-        origin: NSPoint { x: 0.0, y: 0.0 },
-        size: glass_frame.size,
-    };
-    let pad_x = if settled {
-        config::SETTLED_PADDING_X
-    } else {
-        config::LAUNCH_PADDING_X
-    };
-    let icon_size = if settled { 18.0 } else { 22.0 };
-    let gap = if settled {
-        config::SETTLED_GAP
-    } else {
-        config::LAUNCH_GAP
-    };
-    let hint_width = if settled {
-        config::SETTLED_HINT_WIDTH
-    } else {
-        config::LAUNCH_HINT_WIDTH
-    };
-    let baseline_y = ((content_bounds.size.height - 18.0) * 0.5).round();
-    let mut text_x = pad_x;
-    let icon_frame = Some(NSRect {
-        origin: NSPoint {
-            x: pad_x.round(),
-            y: ((content_bounds.size.height - icon_size) * 0.5).round(),
-        },
-        size: NSSize {
-            width: icon_size,
-            height: icon_size,
-        },
-    });
-    text_x += icon_size + gap;
-
-    let hint_frame = NSRect {
-        origin: NSPoint {
-            x: (content_bounds.size.width - pad_x - hint_width).round(),
-            y: baseline_y,
-        },
-        size: NSSize {
-            width: hint_width,
-            height: 18.0,
-        },
-    };
-    let title_frame = NSRect {
-        origin: NSPoint {
-            x: text_x.round(),
-            y: baseline_y,
-        },
-        size: NSSize {
-            width: (content_bounds.size.width - text_x - hint_width - pad_x - 8.0).max(96.0),
-            height: 18.0,
-        },
-    };
+    let text_y = (m.height - config::TEXT_HEIGHT) * 0.5;
+    let title_x = m.padding_x + m.icon_size + m.gap;
+    let title_width = (m.width - title_x - m.hint_width - m.padding_x - config::TITLE_HINT_GAP)
+        .max(config::MIN_TITLE_WIDTH);
 
     HudLayout {
-        glass_frame,
-        icon_frame,
-        title_frame,
-        hint_frame,
-        title_alpha: if settled { 0.0 } else { 1.0 },
+        glass_frame: rect(
+            (bounds.size.width - m.width) * 0.5,
+            bounds.size.height - (m.top_margin + notch_offset) - m.height,
+            m.width,
+            m.height,
+        ),
+        icon_frame: rect(
+            m.padding_x,
+            (m.height - m.icon_size) * 0.5,
+            m.icon_size,
+            m.icon_size,
+        ),
+        title_frame: rect(title_x, text_y, title_width, config::TEXT_HEIGHT),
+        hint_frame: rect(
+            m.width - m.padding_x - m.hint_width,
+            text_y,
+            m.hint_width,
+            config::TEXT_HEIGHT,
+        ),
     }
 }
 
@@ -281,277 +235,284 @@ fn make_hud_label(
     label
 }
 
-pub(crate) fn mount(mtm: MainThreadMarker, host_view: &NSView, screen: &NSScreen) {
-    clear();
+/// Runs `changes` as one animation. Changes made through `animator()` in it animate.
+fn animate(
+    duration_secs: f64,
+    changes: impl Fn() + 'static,
+    completion: Option<&block2::DynBlock<dyn Fn()>>,
+) {
+    let changes = block2::RcBlock::new(move |context: NonNull<NSAnimationContext>| {
+        let context = unsafe { context.as_ref() };
+        context.setDuration(duration_secs);
+        context.setAllowsImplicitAnimation(true);
+        changes();
+    });
+    NSAnimationContext::runAnimationGroup_completionHandler(&changes, completion);
+}
 
-    let bounds = host_view.bounds();
-    let notch_offset = notch_top_offset(screen, config::TOP_MARGIN_LAUNCH);
-    let notch_offset = if notch_offset > 0.0 {
-        notch_offset
-    } else {
-        fallback_notch_offset(screen, config::TOP_MARGIN_LAUNCH)
-    };
-    let glass = NSGlassEffectView::initWithFrame(
-        NSGlassEffectView::alloc(mtm),
-        hud_layout(bounds, false, notch_offset).glass_frame,
-    );
-    glass.setStyle(NSGlassEffectViewStyle::Regular);
-    glass.setCornerRadius(config::CORNER_RADIUS);
-    glass.setTintColor(None);
-    glass.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewMinXMargin
-            | NSAutoresizingMaskOptions::ViewMaxXMargin
-            | NSAutoresizingMaskOptions::ViewMinYMargin,
-    );
+pub struct Hud {
+    pub glass: Retained<NSGlassEffectView>,
+    icon: Option<Retained<NSImageView>>,
+    pub title: Retained<NSTextField>,
+    pub hint: Retained<NSTextField>,
+    pub notch_offset: f64,
+    presentation: Cell<Presentation>,
+}
 
-    let content = NSView::initWithFrame(NSView::alloc(mtm), glass.bounds());
-    content.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    glass.setContentView(Some(&content));
+/// How the HUD is shown at the moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Presentation {
+    settled: bool,
+    hidden: bool,
+    reduce_motion: bool,
+}
 
-    let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str("record.circle.fill"),
-        Some(&NSString::from_str("Overlay active")),
-    )
-    .or_else(|| {
-        NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("circle.fill"),
+impl Hud {
+    /// Adds the HUD to `host_view`. The caller settles it after `SETTLE_DELAY_SECS`.
+    pub fn mount(mtm: MainThreadMarker, host_view: &NSView, screen: &NSScreen) -> Self {
+        let notch_offset = notch_offset(
+            screen.frame(),
+            screen.auxiliaryTopLeftArea(),
+            screen.auxiliaryTopRightArea(),
+            screen.safeAreaInsets().top,
+        );
+        let layout = hud_layout(host_view.bounds(), false, notch_offset);
+
+        let glass =
+            NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), layout.glass_frame);
+        glass.setStyle(NSGlassEffectViewStyle::Regular);
+        glass.setCornerRadius(config::SETTLED.height / 2.0);
+        glass.setTintColor(None);
+        glass.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin
+                | NSAutoresizingMaskOptions::ViewMaxXMargin
+                | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+
+        let content = NSView::initWithFrame(NSView::alloc(mtm), glass.bounds());
+        content.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        glass.setContentView(Some(&content));
+
+        let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("record.circle.fill"),
             Some(&NSString::from_str("Overlay active")),
         )
-    })
-    .map(|image| {
-        let view = NSImageView::imageViewWithImage(&image, mtm);
-        view.setContentTintColor(Some(&NSColor::controlAccentColor()));
-        view
-    });
+        .or_else(|| {
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("circle.fill"),
+                Some(&NSString::from_str("Overlay active")),
+            )
+        })
+        .map(|image| {
+            let view = NSImageView::imageViewWithImage(&image, mtm);
+            view.setContentTintColor(Some(&NSColor::controlAccentColor()));
+            view
+        });
+        if let Some(icon) = &icon {
+            icon.setFrame(layout.icon_frame);
+            content.addSubview(icon);
+        }
 
-    let title = make_hud_label(mtm, "Coomer", 13.0, true);
-    let hint = make_hud_label(mtm, "Esc to close", 12.0, false);
+        let title = make_hud_label(mtm, "Coomer", 13.0, true);
+        title.setFrame(layout.title_frame);
+        content.addSubview(&title);
 
-    if let Some(icon) = &icon {
-        content.addSubview(icon);
-    }
-    content.addSubview(&title);
-    content.addSubview(&hint);
+        let hint = make_hud_label(mtm, "Esc to close", 12.0, false);
+        hint.setFrame(layout.hint_frame);
+        content.addSubview(&hint);
 
-    host_view.addSubview(&glass);
-    glass.setAlphaValue(1.0);
-
-    HUD.with(|slot| {
-        *slot.borrow_mut() = Some(OverlayHud {
+        host_view.addSubview(&glass);
+        Self {
             glass,
-            content,
             icon,
             title,
             hint,
-            settled: false,
-            hidden: false,
-            reduce_motion: reduce_motion_enabled(),
-            notch_top_offset: notch_offset,
-        });
-    });
+            notch_offset,
+            presentation: Cell::new(Presentation {
+                settled: false,
+                hidden: false,
+                reduce_motion: reduce_motion_enabled(),
+            }),
+        }
+    }
 
-    apply_layout(bounds, false);
-    schedule_settle();
-}
-
-fn apply_layout(bounds: NSRect, settled: bool) {
-    HUD.with(|slot| {
-        let hud_slot = slot.borrow();
-        let Some(hud) = hud_slot.as_ref() else {
-            return;
+    /// Hides or shows the pill for the session's current Pointer and Flashlight.
+    pub fn refresh(&self, bounds: NSRect, session: &SessionSnapshot) {
+        let shown = self.presentation.get();
+        let home_frame = hud_layout(bounds, shown.settled, self.notch_offset).glass_frame;
+        let hidden = is_obstructing(bounds, home_frame, session);
+        let reduce_motion = reduce_motion_enabled();
+        let wanted = Presentation {
+            hidden,
+            reduce_motion,
+            ..shown
         };
+        if wanted == shown {
+            return;
+        }
+        self.presentation.set(wanted);
 
-        let layout = hud_layout(bounds, settled, hud.notch_top_offset);
+        let glass = self.glass.clone();
+        let frame = presentation_frame(bounds, home_frame, hidden, reduce_motion);
+        if reduce_motion {
+            glass.setFrame(frame);
+        } else {
+            glass.setAlphaValue(1.0);
+        }
+        let changes = move || {
+            if !reduce_motion {
+                glass.animator().setFrame(frame);
+            }
+            glass.animator().setAlphaValue(presentation_alpha(hidden));
+        };
+        animate(config::VISIBILITY_DURATION_SECS, changes, None);
+    }
+
+    /// Shrinks the pill to its settled size and fades the title out.
+    pub fn settle(&self, bounds: NSRect) {
         let reduce_motion = reduce_motion_enabled();
-        hud.glass.setFrame(presentation_frame(
-            bounds,
-            layout.glass_frame,
-            hud.hidden,
+        let hidden = self.presentation.get().hidden;
+        self.presentation.set(Presentation {
+            settled: true,
+            hidden,
             reduce_motion,
-        ));
-        hud.glass.setAlphaValue(presentation_alpha(hud.hidden));
-        let content_bounds = hud.glass.bounds();
-        hud.content.setFrame(content_bounds);
-
-        if let Some(icon) = &hud.icon
-            && let Some(icon_frame) = layout.icon_frame
-        {
-            icon.setFrame(icon_frame);
-        }
-
-        hud.hint.setFrame(layout.hint_frame);
-        let title_view = &hud.title;
-        if !title_view.isDescendantOf(&hud.content) {
-            hud.content.addSubview(title_view);
-        }
-        title_view.setHidden(settled);
-        title_view.setAlphaValue(layout.title_alpha);
-        title_view.setFrame(layout.title_frame);
-    });
-}
-
-pub(crate) fn update_visibility(
-    pointer_view: NSPoint,
-    flashlight_radius: f64,
-    flashlight_progress: f64,
-) {
-    let Some((glass, target, alpha, reduce_motion)) = HUD.with(|slot| {
-        let mut hud_slot = slot.borrow_mut();
-        let hud = hud_slot.as_mut()?;
-        let bounds = unsafe { hud.glass.superview() }?.bounds();
-        let home_frame = hud_layout(bounds, hud.settled, hud.notch_top_offset).glass_frame;
-        let reduce_motion = reduce_motion_enabled();
-        let hover = point_in_rect(pointer_view, home_frame);
-        let flashlight_visible = flashlight_progress > 0.0;
-        let flashlight_radius =
-            flashlight_radius * (0.9 + 0.1 * flashlight_progress.clamp(0.0, 1.0));
-        let flashlight_overlap = flashlight_visible
-            && circle_intersects_rect(
-                pointer_view,
-                flashlight_radius,
-                expand_rect(
-                    home_frame,
-                    config::FLASHLIGHT_OVERLAP_PADDING,
-                    config::FLASHLIGHT_OVERLAP_PADDING,
-                ),
-            );
-        let in_top_corridor = top_corridor_rect(bounds, home_frame)
-            .map(|rect| point_in_rect(pointer_view, rect))
-            .unwrap_or(false);
-        let hidden = hover || flashlight_overlap || in_top_corridor;
-        if hud.hidden == hidden && hud.reduce_motion == reduce_motion {
-            return None;
-        }
-
-        hud.hidden = hidden;
-        hud.reduce_motion = reduce_motion;
-        Some((
-            hud.glass.clone(),
-            presentation_frame(bounds, home_frame, hidden, reduce_motion),
-            presentation_alpha(hidden),
-            reduce_motion,
-        ))
-    }) else {
-        return;
-    };
-
-    if reduce_motion {
-        glass.setFrame(target);
-        let changes = block2::RcBlock::new(move |ctx: core::ptr::NonNull<NSAnimationContext>| {
-            let ctx = unsafe { ctx.as_ref() };
-            ctx.setDuration(config::VISIBILITY_FADE_SECS);
-            ctx.setAllowsImplicitAnimation(true);
-            glass.animator().setAlphaValue(alpha);
         });
-        NSAnimationContext::runAnimationGroup(&changes);
-    } else {
-        glass.setAlphaValue(1.0);
-        let changes = block2::RcBlock::new(move |ctx: core::ptr::NonNull<NSAnimationContext>| {
-            let ctx = unsafe { ctx.as_ref() };
-            ctx.setDuration(config::VISIBILITY_SLIDE_SECS);
-            ctx.setAllowsImplicitAnimation(true);
-            glass.animator().setFrame(target);
-            glass.animator().setAlphaValue(alpha);
-        });
-        NSAnimationContext::runAnimationGroup(&changes);
+
+        let layout = hud_layout(bounds, true, self.notch_offset);
+        let glass_frame = presentation_frame(bounds, layout.glass_frame, hidden, reduce_motion);
+        let glass = self.glass.clone();
+        let icon = self.icon.clone();
+        let title = self.title.clone();
+        let hint = self.hint.clone();
+        let changes = move || {
+            glass.animator().setFrame(glass_frame);
+            glass.animator().setAlphaValue(presentation_alpha(hidden));
+            if let Some(icon) = &icon {
+                icon.animator().setFrame(layout.icon_frame);
+            }
+            hint.animator().setFrame(layout.hint_frame);
+            title.animator().setFrame(layout.title_frame);
+            title.animator().setAlphaValue(0.0);
+        };
+        let title = self.title.clone();
+        let hide_title = block2::RcBlock::new(move || title.setHidden(true));
+        animate(config::SETTLE_DURATION_SECS, changes, Some(&hide_title));
     }
 }
 
-fn animate_to_settled() {
-    let hud = HUD.with(|slot| {
-        let mut hud_slot = slot.borrow_mut();
-        let hud = hud_slot.as_mut()?;
-        if hud.settled {
-            return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::OverlaySession;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+    }
+
+    fn screen() -> NSRect {
+        rect(0.0, 0.0, 1440.0, 900.0)
+    }
+
+    fn session(x: f64, y: f64, flashlight_progress: f64) -> SessionSnapshot {
+        SessionSnapshot {
+            flashlight_progress,
+            ..OverlaySession::new(NSPoint::new(x, y)).snapshot()
         }
-        hud.settled = true;
-        hud.reduce_motion = reduce_motion_enabled();
-        Some((
-            hud.glass.clone(),
-            hud.icon.clone(),
-            hud.title.clone(),
-            hud.hint.clone(),
-            hud.hidden,
-            hud.reduce_motion,
-        ))
-    });
-    let Some((glass, icon, title, hint, hidden, reduce_motion)) = hud else {
-        return;
-    };
+    }
 
-    let bounds = unsafe { glass.superview() }
-        .map(|view| view.bounds())
-        .unwrap_or_else(|| glass.frame());
-    let notch_top_offset = HUD.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|hud| hud.notch_top_offset)
-            .unwrap_or(0.0)
-    });
-    let layout = hud_layout(bounds, true, notch_top_offset);
-    let glass_frame = presentation_frame(bounds, layout.glass_frame, hidden, reduce_motion);
-    let glass_alpha = presentation_alpha(hidden);
-    title.setHidden(false);
-    title.setAlphaValue(1.0);
+    #[test]
+    fn launch_layout_centers_the_pill_below_the_top_edge() {
+        assert_eq!(
+            hud_layout(screen(), false, 0.0),
+            HudLayout {
+                glass_frame: rect(576.0, 822.0, 288.0, 58.0),
+                icon_frame: rect(20.0, 18.0, 22.0, 22.0),
+                title_frame: rect(52.0, 20.0, 122.0, 18.0),
+                hint_frame: rect(182.0, 20.0, 86.0, 18.0),
+            }
+        );
+    }
 
-    let title_for_layout = title.clone();
-    let title_for_fade = title.clone();
-    let changes = block2::RcBlock::new(move |ctx: core::ptr::NonNull<NSAnimationContext>| {
-        let ctx = unsafe { ctx.as_ref() };
-        ctx.setDuration(config::ANIMATION_DURATION_SECS);
-        ctx.setAllowsImplicitAnimation(true);
+    #[test]
+    fn settled_layout_is_smaller_and_closer_to_the_top_edge() {
+        assert_eq!(
+            hud_layout(screen(), true, 0.0),
+            HudLayout {
+                glass_frame: rect(648.0, 840.0, 144.0, 46.0),
+                icon_frame: rect(12.0, 14.0, 18.0, 18.0),
+                title_frame: rect(38.0, 14.0, 96.0, 18.0),
+                hint_frame: rect(52.0, 14.0, 80.0, 18.0),
+            }
+        );
+    }
 
-        glass.animator().setFrame(glass_frame);
-        glass.animator().setAlphaValue(glass_alpha);
-        if let Some(icon) = &icon
-            && let Some(icon_frame) = layout.icon_frame
-        {
-            icon.animator().setFrame(icon_frame);
-        }
-        hint.animator().setFrame(layout.hint_frame);
-        title_for_layout.animator().setFrame(layout.title_frame);
-        title_for_fade.animator().setAlphaValue(0.0);
-    });
-    let title_for_hide = title.clone();
-    let completion = block2::RcBlock::new(move || {
-        title_for_hide.setHidden(true);
-    });
-    NSAnimationContext::runAnimationGroup_completionHandler(&changes, Some(&completion));
-}
+    #[test]
+    fn notch_pushes_the_pill_down() {
+        let left = rect(0.0, 868.0, 620.0, 32.0);
+        let right = rect(820.0, 868.0, 620.0, 32.0);
+        assert_eq!(notch_offset(screen(), left, right, 32.0), 18.0);
+        assert_eq!(
+            hud_layout(screen(), false, 18.0).glass_frame,
+            rect(576.0, 804.0, 288.0, 58.0)
+        );
+    }
 
-fn clear_timer() {
-    HUD_ANIMATION_TIMER.with(|slot| {
-        if let Some(timer) = slot.borrow_mut().take() {
-            timer.invalidate();
-        }
-    });
-}
+    #[test]
+    fn notch_offset_falls_back_to_the_safe_area() {
+        assert_eq!(
+            notch_offset(screen(), NSRect::ZERO, NSRect::ZERO, 32.0),
+            18.0
+        );
+        assert_eq!(notch_offset(screen(), NSRect::ZERO, NSRect::ZERO, 0.0), 0.0);
+    }
 
-fn schedule_settle() {
-    clear_timer();
-    let block = block2::RcBlock::new(move |_timer: core::ptr::NonNull<NSTimer>| {
-        clear_timer();
-        animate_to_settled();
-    });
-    let timer = unsafe {
-        NSTimer::scheduledTimerWithTimeInterval_repeats_block(
-            config::ANIMATION_DELAY_SECS,
-            false,
-            &block,
-        )
-    };
-    HUD_ANIMATION_TIMER.with(|slot| {
-        *slot.borrow_mut() = Some(timer);
-    });
-}
+    #[test]
+    fn notch_offset_works_on_a_screen_away_from_the_origin() {
+        let frame = rect(-1440.0, 200.0, 1440.0, 900.0);
+        let left = rect(-1440.0, 1068.0, 620.0, 32.0);
+        let right = rect(-620.0, 1068.0, 620.0, 32.0);
+        assert_eq!(notch_offset(frame, left, right, 0.0), 18.0);
+    }
 
-pub(crate) fn clear() {
-    clear_timer();
-    HUD.with(|slot| {
-        if let Some(hud) = slot.borrow_mut().take() {
-            hud.glass.removeFromSuperview();
-        }
-    });
+    #[test]
+    fn hud_hides_under_the_pointer_and_between_it_and_the_top_edge() {
+        let home = hud_layout(screen(), false, 0.0).glass_frame;
+        let corridor_left = home.origin.x - config::TOP_CORRIDOR_PADDING_X;
+        let hides = |x, y| is_obstructing(screen(), home, &session(x, y, 0.0));
+
+        assert!(hides(720.0, 850.0));
+        assert!(hides(720.0, 895.0));
+        assert!(hides(corridor_left, 895.0));
+        assert!(!hides(corridor_left - 1.0, 895.0));
+        assert!(!hides(720.0, 821.0));
+    }
+
+    #[test]
+    fn hud_hides_when_a_lit_flashlight_reaches_it() {
+        let home = hud_layout(screen(), false, 0.0).glass_frame;
+        let lit = session(0.0, 0.0, 1.0);
+        let reach = lit.drawn_flashlight_radius() + config::FLASHLIGHT_OVERLAP_PADDING;
+        let hides = |distance, progress| {
+            let session = session(720.0, home.origin.y - distance, progress);
+            is_obstructing(screen(), home, &session)
+        };
+
+        assert!(hides(reach - 1.0, 1.0));
+        assert!(!hides(reach + 1.0, 1.0));
+        assert!(!hides(reach - 1.0, 0.0));
+    }
+
+    #[test]
+    fn hidden_pill_slides_off_or_stays_put_with_reduce_motion() {
+        let home = hud_layout(screen(), false, 0.0).glass_frame;
+        assert_eq!(presentation_frame(screen(), home, false, false), home);
+        assert_eq!(presentation_frame(screen(), home, true, true), home);
+        assert_eq!(
+            presentation_frame(screen(), home, true, false),
+            rect(576.0, 902.0, 288.0, 58.0)
+        );
+    }
 }

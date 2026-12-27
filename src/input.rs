@@ -1,10 +1,5 @@
-use core::ptr::NonNull;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView};
-use objc2_foundation::{MainThreadMarker, NSPoint};
-use std::cell::RefCell;
-use std::rc::Rc;
+use objc2_foundation::NSPoint;
 
 mod key {
     pub const FLASHLIGHT_TOGGLE: u16 = 3;
@@ -54,41 +49,46 @@ pub enum OverlayIntent {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntentResult {
-    Consume,
+/// What to do with one event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EventRoute {
+    Act(OverlayIntent),
+    /// Nothing for the Overlay to do, and AppKit must not see it.
+    Swallow,
     PassThrough,
-    StopOverlay,
 }
 
-pub trait OverlayIntentSink {
-    fn handle(&mut self, intent: OverlayIntent) -> IntentResult;
-}
-
-thread_local! {
-    static ACTIVE_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
-}
-
-pub fn remove_overlay_monitor() {
-    ACTIVE_MONITOR.with(|c| {
-        if let Some(m) = c.borrow_mut().take() {
-            unsafe {
-                NSEvent::removeMonitor(&m);
+/// Routes `event`, reading its Pointer in `view`'s coordinates.
+pub fn route_event(event: &NSEvent, view: &NSView) -> EventRoute {
+    let pointer_view = view.convertPoint_fromView(event.locationInWindow(), None);
+    match event.r#type() {
+        NSEventType::KeyDown => overlay_intent_for_key_down(event.keyCode(), pointer_view)
+            .map_or(EventRoute::Swallow, EventRoute::Act),
+        NSEventType::KeyUp => EventRoute::Swallow,
+        NSEventType::ScrollWheel => {
+            let dy = event.scrollingDeltaY();
+            if dy == 0.0 {
+                return EventRoute::PassThrough;
             }
+            EventRoute::Act(OverlayIntent::ScrollWheel {
+                pointer_view,
+                dy,
+                precise: event.hasPreciseScrollingDeltas(),
+                command: event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Command),
+            })
         }
-    });
-}
-
-pub struct LocalMonitorGuard;
-
-impl Drop for LocalMonitorGuard {
-    fn drop(&mut self) {
-        remove_overlay_monitor();
+        NSEventType::LeftMouseDown => {
+            EventRoute::Act(OverlayIntent::LeftMouseDown { pointer_view })
+        }
+        NSEventType::LeftMouseDragged => {
+            EventRoute::Act(OverlayIntent::LeftMouseDragged { pointer_view })
+        }
+        NSEventType::LeftMouseUp => EventRoute::Act(OverlayIntent::LeftMouseUp { pointer_view }),
+        NSEventType::MouseMoved => EventRoute::Act(OverlayIntent::PointerMoved { pointer_view }),
+        _ => EventRoute::PassThrough,
     }
-}
-
-fn event_point_in_view(ev: &NSEvent, view: &NSView) -> NSPoint {
-    view.convertPoint_fromView(ev.locationInWindow(), None)
 }
 
 fn overlay_intent_for_key_down(key_code: u16, pointer_view: NSPoint) -> Option<OverlayIntent> {
@@ -102,115 +102,9 @@ fn overlay_intent_for_key_down(key_code: u16, pointer_view: NSPoint) -> Option<O
     }
 }
 
-pub fn install_overlay_monitor<S: OverlayIntentSink + 'static>(
-    _mtm: MainThreadMarker,
-    view: Retained<NSView>,
-    sink: S,
-) -> LocalMonitorGuard {
-    remove_overlay_monitor();
-
-    let sink = Rc::new(RefCell::new(sink));
-    let view_for_block = view.clone();
-    let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-        let ev = unsafe { event.as_ref() };
-        let ty = ev.r#type();
-
-        if ty == NSEventType::KeyDown {
-            let pointer_view = event_point_in_view(ev, &view_for_block);
-            let intent = overlay_intent_for_key_down(ev.keyCode(), pointer_view);
-            if let Some(intent) = intent {
-                match sink.borrow_mut().handle(intent) {
-                    IntentResult::PassThrough => return event.as_ptr(),
-                    IntentResult::Consume | IntentResult::StopOverlay => {
-                        return core::ptr::null_mut();
-                    }
-                }
-            }
-            return core::ptr::null_mut();
-        }
-
-        if ty == NSEventType::KeyUp {
-            return core::ptr::null_mut();
-        }
-
-        if ty == NSEventType::ScrollWheel {
-            let dy = ev.scrollingDeltaY();
-            if dy == 0.0 {
-                return event.as_ptr();
-            }
-            let point = event_point_in_view(ev, &view_for_block);
-            let precise = ev.hasPreciseScrollingDeltas();
-            let command = ev.modifierFlags().contains(NSEventModifierFlags::Command);
-            return match sink.borrow_mut().handle(OverlayIntent::ScrollWheel {
-                pointer_view: point,
-                dy,
-                precise,
-                command,
-            }) {
-                IntentResult::PassThrough => event.as_ptr(),
-                IntentResult::Consume | IntentResult::StopOverlay => core::ptr::null_mut(),
-            };
-        }
-        if ty == NSEventType::LeftMouseDown {
-            let point = event_point_in_view(ev, &view_for_block);
-            return match sink.borrow_mut().handle(OverlayIntent::LeftMouseDown {
-                pointer_view: point,
-            }) {
-                IntentResult::PassThrough => event.as_ptr(),
-                IntentResult::Consume | IntentResult::StopOverlay => core::ptr::null_mut(),
-            };
-        }
-        if ty == NSEventType::LeftMouseDragged {
-            let point = event_point_in_view(ev, &view_for_block);
-            return match sink.borrow_mut().handle(OverlayIntent::LeftMouseDragged {
-                pointer_view: point,
-            }) {
-                IntentResult::PassThrough => event.as_ptr(),
-                IntentResult::Consume | IntentResult::StopOverlay => core::ptr::null_mut(),
-            };
-        }
-        if ty == NSEventType::LeftMouseUp {
-            let point = event_point_in_view(ev, &view_for_block);
-            return match sink.borrow_mut().handle(OverlayIntent::LeftMouseUp {
-                pointer_view: point,
-            }) {
-                IntentResult::PassThrough => event.as_ptr(),
-                IntentResult::Consume | IntentResult::StopOverlay => core::ptr::null_mut(),
-            };
-        }
-        if ty == NSEventType::MouseMoved {
-            let point = event_point_in_view(ev, &view_for_block);
-            return match sink.borrow_mut().handle(OverlayIntent::PointerMoved {
-                pointer_view: point,
-            }) {
-                IntentResult::PassThrough => event.as_ptr(),
-                IntentResult::Consume | IntentResult::StopOverlay => core::ptr::null_mut(),
-            };
-        }
-        event.as_ptr()
-    });
-
-    let monitor = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(local_monitor_mask(), &block)
-    }
-    .expect("addLocalMonitorForEventsMatchingMask");
-
-    ACTIVE_MONITOR.with(|c| {
-        *c.borrow_mut() = Some(monitor.clone());
-    });
-
-    LocalMonitorGuard
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn intent_result_distinct() {
-        assert_ne!(IntentResult::Consume, IntentResult::PassThrough);
-        assert_ne!(IntentResult::Consume, IntentResult::StopOverlay);
-    }
 
     #[test]
     fn key_down_maps_quit_and_escape() {
@@ -232,6 +126,18 @@ mod tests {
             overlay_intent_for_key_down(key::RESET, p),
             Some(OverlayIntent::Reset { pointer_view: p })
         );
+    }
+
+    #[test]
+    fn key_down_maps_flashlight_and_zoom() {
+        let p = NSPoint { x: 0.0, y: 0.0 };
+        for (key_code, intent) in [
+            (key::FLASHLIGHT_TOGGLE, OverlayIntent::ToggleFlashlight),
+            (key::ZOOM_IN, OverlayIntent::ZoomIn),
+            (key::ZOOM_OUT, OverlayIntent::ZoomOut),
+        ] {
+            assert_eq!(overlay_intent_for_key_down(key_code, p), Some(intent));
+        }
     }
 
     #[test]

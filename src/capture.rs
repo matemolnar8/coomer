@@ -1,11 +1,11 @@
-use core_graphics::display::CGDisplay;
-use core_graphics::image::CGImage;
 use objc2::rc::Retained;
 use objc2_app_kit::NSScreen;
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::{CGDirectDisplayID, CGImage};
 use objc2_foundation::{MainThreadMarker, NSMouseInRect, NSNumber, NSPoint, NSRect, ns_string};
 
 pub struct CapturedDisplay {
-    pub screenshot: CGImage,
+    pub screenshot: CFRetained<CGImage>,
     pub screen: Retained<NSScreen>,
 }
 
@@ -18,7 +18,8 @@ pub fn capture_display(mtm: MainThreadMarker, pointer: NSPoint) -> Result<Captur
         .or_else(|| screens.firstObject())
         .ok_or("no NSScreen")?;
     let display_id = display_id(&screen).ok_or("no display id in NSScreen deviceDescription")?;
-    let screenshot = CGDisplay::new(display_id).image().ok_or(
+    #[allow(deprecated)]
+    let screenshot = objc2_core_graphics::CGDisplayCreateImage(display_id).ok_or(
         "CGDisplayCreateImage returned null (grant Screen Recording to coomer in System Settings)",
     )?;
     Ok(CapturedDisplay { screenshot, screen })
@@ -30,7 +31,7 @@ fn is_under_pointer(screen_frame: NSRect, pointer: NSPoint) -> bool {
     NSMouseInRect(pointer, screen_frame, false)
 }
 
-fn display_id(screen: &NSScreen) -> Option<u32> {
+fn display_id(screen: &NSScreen) -> Option<CGDirectDisplayID> {
     let number = screen
         .deviceDescription()
         .objectForKey(ns_string!("NSScreenNumber"))?;

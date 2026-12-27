@@ -1,11 +1,10 @@
-use core_graphics::access::ScreenCaptureAccess;
 use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication};
+use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use objc2_foundation::{MainThreadMarker, NSString};
 
 /// Asks for Screen Recording Permission if coomer doesn't have it. Returns whether it does now.
 pub fn ensure_screen_capture_access(mtm: MainThreadMarker, app: &NSApplication) -> bool {
-    let access = ScreenCaptureAccess;
-    if access.preflight() {
+    if CGPreflightScreenCaptureAccess() {
         return true;
     }
 
@@ -25,5 +24,5 @@ pub fn ensure_screen_capture_access(mtm: MainThreadMarker, app: &NSApplication) 
 
     let _ = alert.runModal();
 
-    access.request()
+    CGRequestScreenCaptureAccess()
 }
